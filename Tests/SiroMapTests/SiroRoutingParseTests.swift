@@ -13,8 +13,4 @@ final class SiroRoutingParseTests: XCTestCase {
         XCTAssertEqual(pts[2].latitude, 43.252, accuracy: 1e-6)
         XCTAssertEqual(pts[2].longitude, -126.453, accuracy: 1e-6)
     }
-
-    func testJsStringEscapes() {
-        XCTAssertEqual(SiroMapView.jsString("a'b\"c</script>"), "\"a'b\\\"c<\\/script>\"")
-    }
 }

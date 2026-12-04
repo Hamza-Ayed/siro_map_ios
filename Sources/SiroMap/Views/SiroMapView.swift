@@ -1,9 +1,12 @@
 /**
  * وظيفة الملف: توفير واجهة عرض الخريطة SiroMapView لنظام iOS تدعم العرض ثنائي وثلاثي الأبعاد (2D & 3D).
+ *
+ * تعرض الخريطة بمحرك Siro الأصلي (MapLibre Native fork مع التضاريس ثلاثية الأبعاد) عبر MLNMapView،
+ * لا عبر WKWebView ولا عبر مكتبة MapLibre JS من unpkg.
  */
 import Foundation
-import WebKit
 import SwiftUI
+import MapLibre
 
 #if canImport(UIKit)
 import UIKit
@@ -19,262 +22,274 @@ public protocol SiroMapViewDelegate: AnyObject {
     func mapViewDidFinishLoading(_ mapView: SiroMapView)
 }
 
-/**
- * High-performance iOS Map View displaying Siro 2D & 3D vector maps.
- * Compatible with Google Maps SDK GMSMapView conventions.
- */
-public class SiroMapView: SiroBaseView, WKScriptMessageHandler, WKNavigationDelegate {
-    /// نص Swift ← حرفية نص JavaScript آمنة (للحقن داخل HTML الخريطة)
-    static func jsString(_ value: String) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
-              let arr = String(data: data, encoding: .utf8) else { return "\"\"" }
-        return String(arr.dropFirst().dropLast())
+/// Adds the Siro key to requests to Siro's own hosts (tiles and places). Other hosts never get it.
+///
+/// MapLibre has no per-request hook (MLNNetworkConfigurationDelegate only supplies a session), so the
+/// key is added by a URLProtocol registered on the session configuration that MapLibre uses.
+final class SiroNetworkKeyProtocol: URLProtocol {
+    private static let handledMarker = "SiroNetworkKeyHandled"
+    private static let session = URLSession(configuration: .default)
+    private var dataTask: URLSessionDataTask?
+
+    static func install() {
+        let config = MLNNetworkConfiguration.sharedManager.sessionConfiguration ?? URLSessionConfiguration.default
+        var classes = config.protocolClasses ?? []
+        if !classes.contains(where: { $0 == SiroNetworkKeyProtocol.self }) {
+            classes.insert(SiroNetworkKeyProtocol.self, at: 0)
+        }
+        config.protocolClasses = classes
+        MLNNetworkConfiguration.sharedManager.sessionConfiguration = config
     }
 
+    static func keyed(_ url: URL) -> URL? {
+        let key = SiroMaps.shared.apiKey
+        guard !key.isEmpty,
+              let host = url.host,
+              host == "intaleqapp.com" || host.hasSuffix(".intaleqapp.com"),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let items = comps.queryItems ?? []
+        if items.contains(where: { $0.name == "key" || $0.name == "api_key" }) {
+            return nil
+        }
+        comps.queryItems = items + [URLQueryItem(name: "key", value: key)]
+        return comps.url
+    }
 
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard URLProtocol.property(forKey: handledMarker, in: request) == nil,
+              let url = request.url else { return false }
+        return keyed(url) != nil
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        return request
+    }
+
+    override func startLoading() {
+        guard let mutable = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest,
+              let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        URLProtocol.setProperty(true, forKey: Self.handledMarker, in: mutable)
+        mutable.url = Self.keyed(url) ?? url
+        dataTask = Self.session.dataTask(with: mutable as URLRequest) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.client?.urlProtocol(self, didFailWithError: error)
+                return
+            }
+            if let response = response {
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            if let data = data {
+                self.client?.urlProtocol(self, didLoad: data)
+            }
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        dataTask?.resume()
+    }
+
+    override func stopLoading() {
+        dataTask?.cancel()
+        dataTask = nil
+    }
+}
+
+/**
+ * High-performance iOS Map View displaying Siro 2D & 3D vector maps on the Siro native engine.
+ * Compatible with Google Maps SDK GMSMapView conventions.
+ *
+ * Markers are drawn as symbols with their title as a label. Before 1.3.0 the title was a popup.
+ */
+public class SiroMapView: SiroBaseView, MLNMapViewDelegate {
     public weak var delegate: SiroMapViewDelegate?
     public private(set) var controller: SiroMapController
-    private var webView: WKWebView!
-    private var isMapLoaded: Bool = false
-    private var pendingAsyncCallbacks: [(SiroMapController) -> Void] = []
-    
-    public var is3DEnabled: Bool = false {
-        didSet {
-            set3DMode(is3DEnabled)
-        }
-    }
+
+    private var mapView: MLNMapView!
+    private var styleLoaded: Bool = false
+    private var currentStyleURL: String = SiroStyles.terrain
+    private var readyCallbacks: [(SiroMapController) -> Void] = []
+    private var whenReady: [(MLNMapView) -> Void] = []
+    private var markers: [(id: String, coordinate: SiroLatLng, title: String?)] = []
+    private var initialCamera: SiroCameraPosition
+
+    /// Set with `set3DMode(_:)`. Read-only so that setting it cannot recurse.
+    public private(set) var is3DEnabled: Bool = false
+
+    private static let markerImageName = "siro-pin"
+    private static let markerSourceId = "siro-markers"
+    private static let markerLayerId = "siro-markers-layer"
 
     public init(frame: CGRect, camera: SiroCameraPosition = SiroCameraPosition(target: SiroLatLng(latitude: 31.9539, longitude: 35.9106), zoom: 12.0)) {
         self.controller = SiroMapController()
+        self.initialCamera = camera
         super.init(frame: frame)
-        setupWebView(initialCamera: camera)
+        setupMap()
     }
 
     required init?(coder: NSCoder) {
         self.controller = SiroMapController()
+        self.initialCamera = SiroCameraPosition(target: SiroLatLng(latitude: 31.9539, longitude: 35.9106), zoom: 12.0)
         super.init(coder: coder)
-        setupWebView(initialCamera: SiroCameraPosition(target: SiroLatLng(latitude: 31.9539, longitude: 35.9106), zoom: 12.0))
+        setupMap()
     }
 
-    private func setupWebView(initialCamera: SiroCameraPosition) {
-        let contentController = WKUserContentController()
-        contentController.add(self, name: "siroMapBridge")
+    private func setupMap() {
+        SiroNetworkKeyProtocol.install()
 
-        let config = WKWebViewConfiguration()
-        config.userContentController = contentController
-        config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
-
-        webView = WKWebView(frame: bounds, configuration: config)
+        let map = MLNMapView(frame: bounds, styleURL: URL(string: currentStyleURL))
+        map.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        map.delegate = self
+        map.zoomLevel = Double(initialCamera.zoom)
+        map.setCenter(
+            CLLocationCoordinate2D(latitude: initialCamera.target.latitude, longitude: initialCamera.target.longitude),
+            zoomLevel: Double(initialCamera.zoom),
+            animated: false
+        )
         #if canImport(UIKit)
-        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.06, green: 0.06, blue: 0.08, alpha: 1.0)
-        webView.scrollView.isScrollEnabled = false
-        #elseif canImport(AppKit)
-        webView.autoresizingMask = [.width, .height]
+        map.backgroundColor = UIColor(red: 0.06, green: 0.06, blue: 0.08, alpha: 1.0)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        map.addGestureRecognizer(tap)
         #endif
-        webView.navigationDelegate = self
-        addSubview(webView)
-
-        loadMapHTML(initialCamera: initialCamera)
+        addSubview(map)
+        mapView = map
     }
 
-    private func loadMapHTML(initialCamera: SiroCameraPosition) {
-        let styleUrl = SiroStyles.terrain
-        let initialLat = initialCamera.target.latitude
-        let initialLng = initialCamera.target.longitude
-        let initialZoom = initialCamera.zoom
-        let initialPitch = initialCamera.viewingAngle
-        let initialBearing = initialCamera.bearing
+    #if canImport(UIKit)
+    @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
+        let point = recognizer.location(in: mapView)
+        let coordinate = mapView.convert(point, toCoordinateFrom: mapView)
+        delegate?.mapView(self, didTapAt: SiroLatLng(latitude: coordinate.latitude, longitude: coordinate.longitude))
+        controller.onMapTap?(SiroLatLng(latitude: coordinate.latitude, longitude: coordinate.longitude))
+    }
+    #endif
 
-        let html = """
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-            <title>Siro Maps</title>
-            <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-            <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
-            <style>
-                html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: #101014; }
-                .marker-pin {
-                    width: 32px;
-                    height: 32px;
-                    border-radius: 50% 50% 50% 0;
-                    background: #0071E3;
-                    position: absolute;
-                    transform: rotate(-45deg);
-                    left: 50%;
-                    top: 50%;
-                    margin: -16px 0 0 -16px;
-                    box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-                    border: 2px solid #ffffff;
-                }
-            </style>
-        </head>
-        <body>
-            <div id="map"></div>
-            <script>
-                var map = new maplibregl.Map({
-                    container: 'map',
-                    style: '\(styleUrl)',
-                    center: [\(initialLng), \(initialLat)],
-                    zoom: \(initialZoom),
-                    pitch: \(initialPitch),
-                    bearing: \(initialBearing),
-                    attributionControl: false,
-                    // بوابة البلاطات ترفض طلب WebView بلا مفتاح (401) لطبقات الأماكن، فنضيفه لنطاقاتنا فقط
-                    transformRequest: function (url) {
-                        var k = \(SiroMapView.jsString(SiroMaps.shared.apiKey));
-                        if (k && /^https:\\/\\/[^\\/]*intaleqapp\\.com\\//.test(url) && !/[?&](key|api_key)=/.test(url)) {
-                            return { url: url + (url.indexOf('?') >= 0 ? '&' : '?') + 'key=' + encodeURIComponent(k) };
-                        }
-                        return { url: url };
-                    }
-                });
+    // MARK: - MLNMapViewDelegate
 
-                var activeMarkers = {};
-
-                map.on('load', function() {
-                    window.webkit.messageHandlers.siroMapBridge.postMessage({ type: 'onMapReady' });
-                });
-
-                map.on('click', function(e) {
-                    window.webkit.messageHandlers.siroMapBridge.postMessage({
-                        type: 'onMapClick',
-                        lat: e.lngLat.lat,
-                        lng: e.lngLat.lng
-                    });
-                });
-
-                map.on('moveend', function() {
-                    var c = map.getCenter();
-                    window.webkit.messageHandlers.siroMapBridge.postMessage({
-                        type: 'onCameraMove',
-                        lat: c.lat,
-                        lng: c.lng,
-                        zoom: map.getZoom(),
-                        pitch: map.getPitch(),
-                        bearing: map.getBearing()
-                    });
-                });
-
-                function setMapStyle(styleUrl) {
-                    map.setStyle(styleUrl);
-                }
-
-                function set3D(enabled) {
-                    if (enabled) {
-                        map.easeTo({ pitch: 65, bearing: -35, duration: 1200 });
-                    } else {
-                        map.easeTo({ pitch: 0, bearing: 0, duration: 1000 });
-                    }
-                }
-
-                function animateTo(lat, lng, zoom, pitch, bearing) {
-                    var opt = { center: [lng, lat], duration: 1200 };
-                    if (zoom !== undefined && zoom !== null) opt.zoom = zoom;
-                    if (pitch !== undefined && pitch !== null) opt.pitch = pitch;
-                    if (bearing !== undefined && bearing !== null) opt.bearing = bearing;
-                    map.flyTo(opt);
-                }
-
-                function addMarker(id, lat, lng, title) {
-                    if (activeMarkers[id]) {
-                        activeMarkers[id].remove();
-                    }
-                    var el = document.createElement('div');
-                    el.className = 'marker-pin';
-                    var m = new maplibregl.Marker({ element: el })
-                        .setLngLat([lng, lat])
-                        .addTo(map);
-                    if (title) {
-                        var popup = new maplibregl.Popup({ offset: 25 }).setText(title);
-                        m.setPopup(popup);
-                    }
-                    activeMarkers[id] = m;
-                }
-
-                function clearMarkers() {
-                    for (var k in activeMarkers) {
-                        activeMarkers[k].remove();
-                    }
-                    activeMarkers = {};
-                }
-            </script>
-        </body>
-        </html>
-        """
-
-        webView.loadHTMLString(html, baseURL: URL(string: SiroMaps.shared.baseUrl))
+    public func mapView(_ mapView: MLNMapView, didFinishLoading style: MLNStyle) {
+        setupStyle(style)
     }
 
-    public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "siroMapBridge",
-              let dict = message.body as? [String: Any],
-              let type = dict["type"] as? String else { return }
+    public func mapView(_ mapView: MLNMapView, regionDidChangeAnimated animated: Bool) {
+        let center = mapView.centerCoordinate
+        let pitch = Double(mapView.camera.pitch)
+        let bearing = mapView.direction
+        SiroTelemetryService.shared.recordPosition(
+            latitude: center.latitude,
+            longitude: center.longitude,
+            speedKmH: 0.0,
+            heading: bearing
+        )
+        let pos = SiroCameraPosition(
+            target: SiroLatLng(latitude: center.latitude, longitude: center.longitude),
+            zoom: Float(mapView.zoomLevel),
+            viewingAngle: pitch,
+            bearing: bearing
+        )
+        delegate?.mapView(self, didChangeCameraPosition: pos)
+        controller.onCameraMove?(pos)
+        controller.onCameraIdle?()
+    }
 
-        switch type {
-        case "onMapReady":
-            isMapLoaded = true
-            delegate?.mapViewDidFinishLoading(self)
-            for cb in pendingAsyncCallbacks {
-                cb(controller)
-            }
-            pendingAsyncCallbacks.removeAll()
-
-        case "onMapClick":
-            if let lat = dict["lat"] as? Double, let lng = dict["lng"] as? Double {
-                let coord = SiroLatLng(latitude: lat, longitude: lng)
-                delegate?.mapView(self, didTapAt: coord)
-            }
-
-        case "onCameraMove":
-            if let lat = dict["lat"] as? Double,
-               let lng = dict["lng"] as? Double,
-               let zoom = dict["zoom"] as? Double,
-               let pitch = dict["pitch"] as? Double,
-               let bearing = dict["bearing"] as? Double {
-                SiroTelemetryService.shared.recordPosition(
-                    latitude: lat,
-                    longitude: lng,
-                    speedKmH: 0.0,
-                    heading: bearing
-                )
-                let pos = SiroCameraPosition(
-                    target: SiroLatLng(latitude: lat, longitude: lng),
-                    zoom: Float(zoom),
-                    viewingAngle: pitch,
-                    bearing: bearing
-                )
-                delegate?.mapView(self, didChangeCameraPosition: pos)
-            }
-
-        default:
-            break
+    /// Runs after every style load (the engine drops sources and layers when the style changes).
+    private func setupStyle(_ style: MLNStyle) {
+        if let pin = Self.makePinImage() {
+            style.setImage(pin, forName: Self.markerImageName)
         }
+        let source = MLNShapeSource(identifier: Self.markerSourceId, shape: nil, options: nil)
+        style.addSource(source)
+
+        let layer = MLNSymbolStyleLayer(identifier: Self.markerLayerId, source: source)
+        layer.iconImageName = NSExpression(forConstantValue: Self.markerImageName)
+        layer.iconAllowsOverlap = NSExpression(forConstantValue: true)
+        layer.text = NSExpression(forKeyPath: "title")
+        layer.textOffset = NSExpression(forConstantValue: NSValue(cgVector: CGVector(dx: 0, dy: 1.4)))
+        layer.textAnchor = NSExpression(forConstantValue: "top")
+        style.addLayer(layer)
+
+        styleLoaded = true
+        refreshMarkers()
+
+        let queued = whenReady
+        whenReady.removeAll()
+        queued.forEach { $0(mapView) }
+
+        if !readyCallbacks.isEmpty {
+            let callbacks = readyCallbacks
+            readyCallbacks.removeAll()
+            callbacks.forEach { $0(controller) }
+        }
+        delegate?.mapViewDidFinishLoading(self)
+    }
+
+    /// Runs `block` now when the style is loaded, else once it is.
+    private func withMap(_ block: @escaping (MLNMapView) -> Void) {
+        if styleLoaded, let map = mapView {
+            block(map)
+        } else {
+            whenReady.append(block)
+        }
+    }
+
+    private func refreshMarkers() {
+        guard let source = mapView?.style?.source(withIdentifier: Self.markerSourceId) as? MLNShapeSource else { return }
+        let features: [MLNPointFeature] = markers.map { marker in
+            let feature = MLNPointFeature()
+            feature.coordinate = CLLocationCoordinate2D(latitude: marker.coordinate.latitude, longitude: marker.coordinate.longitude)
+            feature.attributes = ["id": marker.id, "title": marker.title ?? ""]
+            return feature
+        }
+        source.shape = MLNShapeCollectionFeature(shapes: features)
+    }
+
+    private static func makePinImage() -> UIImage? {
+        #if canImport(UIKit)
+        let size: CGFloat = 64
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
+        let image = renderer.image { ctx in
+            let rect = CGRect(x: 4, y: 4, width: size - 8, height: size - 8)
+            UIColor(red: 0, green: 0.443, blue: 0.890, alpha: 1).setFill()
+            ctx.cgContext.fillEllipse(in: rect)
+            UIColor.white.setStroke()
+            ctx.cgContext.setLineWidth(5)
+            ctx.cgContext.strokeEllipse(in: rect)
+        }
+        return image
+        #else
+        return nil
+        #endif
     }
 
     // MARK: - Public API
 
     public func getMapAsync(completion: @escaping (SiroMapController) -> Void) {
-        if isMapLoaded {
+        if styleLoaded {
             completion(controller)
         } else {
-            pendingAsyncCallbacks.append(completion)
+            readyCallbacks.append(completion)
         }
     }
 
     public func set3DMode(_ enabled: Bool) {
-        self.is3DEnabled = enabled
-        let js = "set3D(\(enabled ? "true" : "false"));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        is3DEnabled = enabled
+        withMap { map in
+            let camera = MLNMapCamera(
+                lookingAtCenter: map.centerCoordinate,
+                altitude: map.camera.altitude,
+                pitch: enabled ? 65 : 0,
+                heading: enabled ? -35 : 0
+            )
+            map.setCamera(camera, animated: true)
+        }
     }
 
     public func setStyle(styleUrl: String) {
-        let js = "setMapStyle('\(styleUrl)');"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        currentStyleURL = styleUrl
+        styleLoaded = false
+        mapView?.styleURL = URL(string: styleUrl)
     }
 
     public func setMapType(_ mapType: SiroMapType) {
@@ -293,21 +308,31 @@ public class SiroMapView: SiroBaseView, WKScriptMessageHandler, WKNavigationDele
     }
 
     public func animateCamera(to coordinate: SiroLatLng, zoom: Float? = nil, pitch: Double? = nil, bearing: Double? = nil) {
-        let zoomStr = zoom != nil ? "\(zoom!)" : "null"
-        let pitchStr = pitch != nil ? "\(pitch!)" : "null"
-        let bearingStr = bearing != nil ? "\(bearing!)" : "null"
-        let js = "animateTo(\(coordinate.latitude), \(coordinate.longitude), \(zoomStr), \(pitchStr), \(bearingStr));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        withMap { map in
+            let center = CLLocationCoordinate2D(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            let camera = map.camera
+            let next = MLNMapCamera(
+                lookingAtCenter: center,
+                altitude: camera.altitude,
+                pitch: pitch.map { CGFloat($0) } ?? camera.pitch,
+                heading: bearing ?? map.direction
+            )
+            map.setCamera(next, animated: true)
+            if let zoom = zoom {
+                map.setZoomLevel(Double(zoom), animated: true)
+            }
+        }
     }
 
     public func addMarker(id: String, coordinate: SiroLatLng, title: String? = nil) {
-        let titleEscaped = title?.replacingOccurrences(of: "'", with: "\\'") ?? ""
-        let js = "addMarker('\(id)', \(coordinate.latitude), \(coordinate.longitude), '\(titleEscaped)');"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        markers.removeAll { $0.id == id }
+        markers.append((id: id, coordinate: coordinate, title: title))
+        refreshMarkers()
     }
 
     public func clearMarkers() {
-        webView.evaluateJavaScript("clearMarkers();", completionHandler: nil)
+        markers.removeAll()
+        refreshMarkers()
     }
 }
 
