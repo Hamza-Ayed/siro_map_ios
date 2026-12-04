@@ -24,6 +24,13 @@ public protocol SiroMapViewDelegate: AnyObject {
  * Compatible with Google Maps SDK GMSMapView conventions.
  */
 public class SiroMapView: SiroBaseView, WKScriptMessageHandler, WKNavigationDelegate {
+    /// نص Swift ← حرفية نص JavaScript آمنة (للحقن داخل HTML الخريطة)
+    static func jsString(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let arr = String(data: data, encoding: .utf8) else { return "\"\"" }
+        return String(arr.dropFirst().dropLast())
+    }
+
 
     public weak var delegate: SiroMapViewDelegate?
     public private(set) var controller: SiroMapController
@@ -116,7 +123,15 @@ public class SiroMapView: SiroBaseView, WKScriptMessageHandler, WKNavigationDele
                     zoom: \(initialZoom),
                     pitch: \(initialPitch),
                     bearing: \(initialBearing),
-                    attributionControl: false
+                    attributionControl: false,
+                    // بوابة البلاطات ترفض طلب WebView بلا مفتاح (401) لطبقات الأماكن، فنضيفه لنطاقاتنا فقط
+                    transformRequest: function (url) {
+                        var k = \(SiroMapView.jsString(SiroMaps.shared.apiKey));
+                        if (k && /^https:\\/\\/[^\\/]*intaleqapp\\.com\\//.test(url) && !/[?&](key|api_key)=/.test(url)) {
+                            return { url: url + (url.indexOf('?') >= 0 ? '&' : '?') + 'key=' + encodeURIComponent(k) };
+                        }
+                        return { url: url };
+                    }
                 });
 
                 var activeMarkers = {};
