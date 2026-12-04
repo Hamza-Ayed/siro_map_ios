@@ -69,16 +69,21 @@ public class SiroRoutingService {
             }
 
             do {
+                // رد /api/maps/route مسطّح (distance م، duration ث، points خط مرمّز 1e5)؛ paths[0] القديم مقبول للتوافق.
+                // قبل 2026-12-04 كان يُقرأ paths فقط فيفشل كل طلب بـ "Malformed route response".
                 if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let paths = json["paths"] as? [[String: Any]], let firstPath = paths.first {
+                   let firstPath = ((json["paths"] as? [[String: Any]])?.first) ?? (json["points"] != nil ? json : nil) {
 
-                    let distance = firstPath["distance"] as? Double ?? 0.0
-                    let timeMs = firstPath["time"] as? Double ?? 0.0
+                    let distance = (firstPath["distance"] as? NSNumber)?.doubleValue ?? 0.0
+                    let durationSeconds = (firstPath["duration"] as? NSNumber)?.doubleValue
+                        ?? ((firstPath["time"] as? NSNumber)?.doubleValue ?? 0.0) / 1000.0
 
                     var coords: [SiroLatLng] = []
                     if let points = firstPath["points"] as? [String: Any],
                        let list = points["coordinates"] as? [[Double]] {
                         coords = list.map { SiroLatLng(latitude: $0[1], longitude: $0[0]) }
+                    } else if let encoded = firstPath["points"] as? String {
+                        coords = SiroRoutingService.decodePolyline(encoded)
                     }
 
                     var steps: [SiroRouteStep] = []
@@ -86,8 +91,8 @@ public class SiroRoutingService {
                         steps = instructions.map {
                             SiroRouteStep(
                                 instructionAr: $0["text"] as? String ?? "",
-                                distanceMeters: $0["distance"] as? Double ?? 0.0,
-                                durationSeconds: ($0["time"] as? Double ?? 0.0) / 1000.0,
+                                distanceMeters: ($0["distance"] as? NSNumber)?.doubleValue ?? 0.0,
+                                durationSeconds: (($0["time"] as? NSNumber)?.doubleValue ?? 0.0) / 1000.0,
                                 maneuverSign: $0["sign"] as? Int ?? 0,
                                 inclinePercentage: 0.0,
                                 envNext: $0["env_next"] as? String,
@@ -100,9 +105,9 @@ public class SiroRoutingService {
                         coordinates: coords,
                         steps: steps,
                         totalDistanceMeters: distance,
-                        totalDurationSeconds: timeMs / 1000.0,
-                        elevationGainMeters: 0.0,
-                        elevationLossMeters: 0.0,
+                        totalDurationSeconds: durationSeconds,
+                        elevationGainMeters: ((firstPath["elevationSummary"] as? [String: Any])?["totalAscentMeters"] as? NSNumber)?.doubleValue ?? 0.0,
+                        elevationLossMeters: ((firstPath["elevationSummary"] as? [String: Any])?["totalDescentMeters"] as? NSNumber)?.doubleValue ?? 0.0,
                         averageInclinePercentage: 0.0,
                         maxInclinePercentage: 0.0
                     )
@@ -115,5 +120,26 @@ public class SiroRoutingService {
                 completion(.failure(error))
             }
         }.resume()
+    }
+
+    /// فك خط Google المرمّز (precision 1e5) إلى نقاط.
+    public static func decodePolyline(_ encoded: String) -> [SiroLatLng] {
+        let bytes = Array(encoded.utf8)
+        var out: [SiroLatLng] = []
+        var index = 0, lat = 0, lng = 0
+        func next() -> Int {
+            var result = 0, shift = 0, b = 0
+            repeat {
+                guard index < bytes.count else { break }
+                b = Int(bytes[index]) - 63; index += 1
+                result |= (b & 0x1f) << shift; shift += 5
+            } while b >= 0x20
+            return (result & 1) != 0 ? ~(result >> 1) : (result >> 1)
+        }
+        while index < bytes.count {
+            lat += next(); lng += next()
+            out.append(SiroLatLng(latitude: Double(lat) / 1e5, longitude: Double(lng) / 1e5))
+        }
+        return out
     }
 }
