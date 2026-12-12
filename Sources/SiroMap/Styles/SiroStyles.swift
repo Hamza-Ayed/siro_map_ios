@@ -33,6 +33,16 @@ public struct SiroStyles {
         return "\(SiroMaps.shared.baseUrl)/style-tourism.json\(keyParam)"
     }
 
+    public static var dawn: String {
+        let keyParam = SiroMaps.shared.apiKey.isEmpty ? "" : "?key=\(SiroMaps.shared.apiKey)"
+        return "\(SiroMaps.shared.baseUrl)/style-dawn.json\(keyParam)"
+    }
+
+    public static var dusk: String {
+        let keyParam = SiroMaps.shared.apiKey.isEmpty ? "" : "?key=\(SiroMaps.shared.apiKey)"
+        return "\(SiroMaps.shared.baseUrl)/style-dusk.json\(keyParam)"
+    }
+
     public static var terrain: String {
         let keyParam = SiroMaps.shared.apiKey.isEmpty ? "" : "?key=\(SiroMaps.shared.apiKey)"
         return "\(SiroMaps.shared.baseUrl)/style-3d-terrain.json\(keyParam)"
