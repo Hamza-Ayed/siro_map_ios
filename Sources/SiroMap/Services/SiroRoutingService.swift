@@ -15,6 +15,18 @@ public struct SiroRouteStep: Codable {
     public var envVariant: String? = nil
 }
 
+public struct SiroSpeedLimitSegment: Codable {
+    public let startIndex: Int
+    public let endIndex: Int
+    public let kmh: Int
+
+    public init(startIndex: Int, endIndex: Int, kmh: Int) {
+        self.startIndex = startIndex
+        self.endIndex = endIndex
+        self.kmh = kmh
+    }
+}
+
 public struct SiroCommercialRoute: Codable {
     public let coordinates: [SiroLatLng]
     public let steps: [SiroRouteStep]
@@ -24,6 +36,39 @@ public struct SiroCommercialRoute: Codable {
     public let elevationLossMeters: Double
     public let averageInclinePercentage: Double
     public let maxInclinePercentage: Double
+    public let speedLimits: [SiroSpeedLimitSegment]
+
+    public init(
+        coordinates: [SiroLatLng],
+        steps: [SiroRouteStep],
+        totalDistanceMeters: Double,
+        totalDurationSeconds: Double,
+        elevationGainMeters: Double = 0.0,
+        elevationLossMeters: Double = 0.0,
+        averageInclinePercentage: Double = 0.0,
+        maxInclinePercentage: Double = 0.0,
+        speedLimits: [SiroSpeedLimitSegment] = []
+    ) {
+        self.coordinates = coordinates
+        self.steps = steps
+        self.totalDistanceMeters = totalDistanceMeters
+        self.totalDurationSeconds = totalDurationSeconds
+        self.elevationGainMeters = elevationGainMeters
+        self.elevationLossMeters = elevationLossMeters
+        self.averageInclinePercentage = averageInclinePercentage
+        self.maxInclinePercentage = maxInclinePercentage
+        self.speedLimits = speedLimits
+    }
+
+    /// Posted road speed limit (km/h) at polyline point `index`, or `nil` when unavailable.
+    public func speedLimit(at index: Int) -> Int? {
+        for seg in speedLimits {
+            if index >= seg.startIndex && index <= seg.endIndex && seg.kmh > 0 {
+                return seg.kmh
+            }
+        }
+        return nil
+    }
 }
 
 /**
@@ -35,17 +80,31 @@ public class SiroRoutingService {
 
     private init() {}
 
+    private static let deviceIdDefaultsKey = "com.siro.maps.device_fingerprint_id"
+
+    /// Stable per-installation device fingerprint sent as `x-siro-device-id` for tenant + device metering.
+    public static var deviceId: String {
+        if let existing = UserDefaults.standard.string(forKey: deviceIdDefaultsKey), existing.count >= 8 {
+            return existing
+        }
+        let fresh = "siro_ios_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+        UserDefaults.standard.set(fresh, forKey: deviceIdDefaultsKey)
+        return fresh
+    }
+
     public func calculateRoute(
         origin: SiroLatLng,
         destination: SiroLatLng,
         profile: String = "car",
         locale: String = "ar",
+        enableSpeedLimits: Bool = false,
         completion: @escaping (Result<SiroCommercialRoute, Error>) -> Void
     ) {
+        let slParam = enableSpeedLimits ? "&speedLimits=true" : ""
         let urlStr = "\(SiroMaps.shared.baseUrl)/api/maps/route?" +
             "fromLat=\(origin.latitude)&fromLng=\(origin.longitude)&" +
             "toLat=\(destination.latitude)&toLng=\(destination.longitude)&" +
-            "profile=\(profile)&steps=true&locale=\(locale)"
+            "profile=\(profile)&steps=true&locale=\(locale)\(slParam)"
 
         guard let url = URL(string: urlStr) else {
             completion(.failure(NSError(domain: "SiroMaps", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"])))
@@ -55,6 +114,8 @@ public class SiroRoutingService {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue(SiroMaps.shared.apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue(Self.deviceId, forHTTPHeaderField: "x-siro-device-id")
+        request.setValue("siro_ios", forHTTPHeaderField: "x-siro-sdk")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -101,6 +162,18 @@ public class SiroRoutingService {
                         }
                     }
 
+                    var speedLimits: [SiroSpeedLimitSegment] = []
+                    if let rawLimits = firstPath["speedLimits"] as? [[String: Any]] {
+                        speedLimits = rawLimits.compactMap { seg in
+                            guard let kmh = (seg["kmh"] as? NSNumber)?.intValue, kmh > 0 else { return nil }
+                            return SiroSpeedLimitSegment(
+                                startIndex: (seg["startIndex"] as? NSNumber)?.intValue ?? 0,
+                                endIndex: (seg["endIndex"] as? NSNumber)?.intValue ?? 0,
+                                kmh: kmh
+                            )
+                        }
+                    }
+
                     let route = SiroCommercialRoute(
                         coordinates: coords,
                         steps: steps,
@@ -109,7 +182,8 @@ public class SiroRoutingService {
                         elevationGainMeters: ((firstPath["elevationSummary"] as? [String: Any])?["totalAscentMeters"] as? NSNumber)?.doubleValue ?? 0.0,
                         elevationLossMeters: ((firstPath["elevationSummary"] as? [String: Any])?["totalDescentMeters"] as? NSNumber)?.doubleValue ?? 0.0,
                         averageInclinePercentage: 0.0,
-                        maxInclinePercentage: 0.0
+                        maxInclinePercentage: 0.0,
+                        speedLimits: speedLimits
                     )
 
                     completion(.success(route))
