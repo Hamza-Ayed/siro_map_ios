@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'SiroMap'
-  s.version          = '1.4.0'
+  s.version          = '1.5.0'
   s.summary          = 'Commercial Maps SDK for iOS (Swift) by Siro Platform.'
   s.description      = <<-DESC
     High-performance commercial map SDK for iOS offering high-resolution 2D vector maps,

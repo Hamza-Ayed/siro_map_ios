@@ -20,13 +20,13 @@ Commercial 2D & 3D sovereign vector map SDK for iOS supporting 3D terrain elevat
    ```
    https://github.com/Hamza-Ayed/siro_map_ios.git
    ```
-4. Select version `1.4.0` or `Up to Next Major Version` and click **Add Package**.
+4. Select version `1.5.0` or `Up to Next Major Version` and click **Add Package**.
 
 Or in your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Hamza-Ayed/siro_map_ios.git", from: "1.4.0")
+    .package(url: "https://github.com/Hamza-Ayed/siro_map_ios.git", from: "1.5.0")
 ]
 ```
 
@@ -34,7 +34,7 @@ dependencies: [
 Add to your `Podfile`:
 
 ```ruby
-pod 'SiroMap', '~> 1.4.0'
+pod 'SiroMap', '~> 1.5.0'
 ```
 
 ---
