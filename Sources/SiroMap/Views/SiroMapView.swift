@@ -140,7 +140,7 @@ public class SiroMapView: SiroBaseView, MLNMapViewDelegate {
     private func setupMap() {
         SiroNetworkKeyProtocol.install()
 
-        let map = MLNMapView(frame: bounds, styleURL: URL(string: currentStyleURL))
+        let map = MLNMapView(frame: bounds)
         map.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         map.delegate = self
         map.zoomLevel = Double(initialCamera.zoom)
@@ -156,6 +156,7 @@ public class SiroMapView: SiroBaseView, MLNMapViewDelegate {
         #endif
         addSubview(map)
         mapView = map
+        applyStyle(currentStyleURL)
     }
 
     #if canImport(UIKit)
@@ -289,7 +290,22 @@ public class SiroMapView: SiroBaseView, MLNMapViewDelegate {
     public func setStyle(styleUrl: String) {
         currentStyleURL = styleUrl
         styleLoaded = false
-        mapView?.styleURL = URL(string: styleUrl)
+        applyStyle(styleUrl)
+    }
+
+    private func applyStyle(_ styleUrl: String) {
+        if styleUrl.hasPrefix("http://") || styleUrl.hasPrefix("https://") {
+            SiroStyleLoader.shared.resolve(url: styleUrl) { [weak self] json in
+                guard let self = self, self.currentStyleURL == styleUrl else { return }
+                if let json = json {
+                    self.mapView?.styleJSON = json
+                } else {
+                    self.mapView?.styleURL = URL(string: styleUrl)
+                }
+            }
+        } else {
+            mapView?.styleURL = URL(string: styleUrl)
+        }
     }
 
     public func setMapType(_ mapType: SiroMapType) {
